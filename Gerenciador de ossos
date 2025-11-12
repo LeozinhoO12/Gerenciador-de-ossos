@@ -1,0 +1,1516 @@
+import bpy
+import json
+import os
+from bpy.app.translations import pgettext, pgettext_iface
+from bpy_extras.io_utils import ExportHelper, ImportHelper
+
+bl_info = {
+    "name": "Gerenciador de Ossos",
+    "blender": (4, 2, 5),
+    "category": "Object",
+    "author": "MeguiTaA12",
+    "version": (1, 6, 1),  # Incrementado para indicar atualização de layout
+    "description": "Uma ferramenta para gerenciar múltiplos modificadores em barras retráteis com presets.",
+}
+
+# --- PropertyGroup Definitions ---
+class GO_BoneItem(bpy.types.PropertyGroup):
+    name: bpy.props.StringProperty(
+        name="Bone Name",
+        update=lambda self, context: self._update_bone_name(context),
+    )
+
+    def _update_bone_name(self, context):
+        # Encontra a qual barra este osso pertence, em vez de usar a barra ativa
+        parent_bar = None
+        props = context.scene.go_gerenciador_ossos_props
+        for bar_item in props.go_copy_bars:
+            for bone_slot in bar_item.ossos_selecionados:
+                if bone_slot == self:
+                    parent_bar = bar_item
+                    break
+            if parent_bar:
+                break
+        
+        # Se não encontrar a barra pai (improvável), sai para evitar erros
+        if not parent_bar:
+            return
+
+        # Se o nome for limpo, apenas retorna
+        if not self.name:
+            return
+
+        # Verifica se o nome do osso já existe *nesta barra específica*
+        for bone_slot in parent_bar.ossos_selecionados:
+            # A verificação deve ignorar o próprio slot que está sendo editado
+            if bone_slot != self and bone_slot.name == self.name:
+                # Se encontrar um duplicado, limpa o nome e retorna
+                self.name = ""
+                return
+        
+        # Se não houver duplicados, aciona a atualização de "alterações não salvas"
+        parent_bar._trigger_unsaved_changes(context)
+
+class GO_CopyBarItem(bpy.types.PropertyGroup):
+    name: bpy.props.StringProperty(
+        name=pgettext_iface("Nome da Barra"),
+        default="Barra",
+        update=lambda self, context: self._update_bar_name(context),
+    )
+    armature_object: bpy.props.PointerProperty(
+        type=bpy.types.Object, 
+        poll=lambda self, obj: obj.type == 'ARMATURE',
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    ossos_selecionados: bpy.props.CollectionProperty(type=GO_BoneItem)
+    modificador_selecionado: bpy.props.StringProperty(
+        default="NONE",
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    # --- Shrinkwrap Properties ---
+    shrinkwrap_target: bpy.props.PointerProperty(
+        name="Alvo", 
+        type=bpy.types.Object,
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_distance: bpy.props.FloatProperty(
+        name="Distância", 
+        default=0.01, 
+        min=0.0,
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_influence: bpy.props.FloatProperty(
+        name="Influência", 
+        default=1.0, 
+        min=0.0, 
+        max=1.0,
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_mode: bpy.props.EnumProperty(
+        name="Modo",
+        items=[
+            ('NEAREST_SURFACE', "Pontos mais próximos da superfície", ""),
+            ('PROJECT', "Projetar", ""),
+            ('NEAREST_VERTEX', "Vértices mais próximos", ""),
+            ('TARGET_PROJECT', "Target Normal Project", "")
+        ],
+        default='PROJECT',
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_axis: bpy.props.EnumProperty(
+        name="Eixo",
+        items=[('POS_X', "X", ""), ('POS_Y', "Y", ""), ('POS_Z', "Z", ""),
+               ('NEG_X', "-X", ""), ('NEG_Y', "-Y", ""), ('NEG_Z', "-Z", "")],
+        default='POS_Y',
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_space: bpy.props.EnumProperty(
+        name="Espaço",
+        items=[('AMBIENT', "Espaço do ambiente", ""),
+               ('CUSTOM', "Espaço Customizado", ""),
+               ('POSE', "Espaço de pose", ""),
+               ('PARENT', "Local com parente", ""),
+               ('LOCAL', "Espaço local", "")],
+        default='LOCAL',
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_snap_mode: bpy.props.EnumProperty(
+        name="Modo de Snap",
+        items=[
+            ('ON_SURFACE', "Na superfície", ""),
+            ('INSIDE', "Lado interno", ""),
+            ('OUTSIDE', "Lado externo", ""),
+            ('OUTSIDE_SURFACE', "Outside Surface", ""),
+            ('ABOVE_SURFACE', "Above Surface", "")
+        ],
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    shrinkwrap_priority: bpy.props.EnumProperty(
+        name="Prioridade",
+        items=[
+            ('LAST', "Sem Ajuste (Último)", "Adiciona a restrição no final da pilha"),
+            ('FIRST', "Com Ajuste (Primeiro)", "Move a restrição para o topo da pilha")
+        ],
+        default='LAST',
+        update=lambda self, context: self._trigger_unsaved_changes(context)
+    )
+    
+    # --- UI Properties ---
+    show_content: bpy.props.BoolProperty(default=True)
+    show_bones: bpy.props.BoolProperty(default=False)
+    show_modifiers: bpy.props.BoolProperty(default=False)
+
+    def _update_bar_name(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if props.is_loading:
+            return
+        if not self.name:
+            self.name = "Barra"
+            return
+        for bar in props.go_copy_bars:
+            if bar != self and bar.name == self.name:
+                self.name = f"{self.name} ({len([b for b in props.go_copy_bars if b.name.startswith(self.name)])})"
+                return
+        self._trigger_unsaved_changes(context)
+
+    def _trigger_unsaved_changes(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if props.is_loading:
+            return
+        props.has_unsaved_changes = True
+        props.unsaved_preset = props.active_preset
+        self._update_unsaved_bars(context)
+
+    def _update_unsaved_bars(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        bars_data = []
+        for bar in props.go_copy_bars:
+            bar_data = {
+                "name": bar.name,
+                "bones": [bone.name for bone in bar.ossos_selecionados if bone.name],
+                "modifier": bar.modificador_selecionado,
+                "shrinkwrap_target": bar.shrinkwrap_target.name if bar.shrinkwrap_target else "",
+                "shrinkwrap_distance": bar.shrinkwrap_distance,
+                "shrinkwrap_influence": bar.shrinkwrap_influence,
+                "shrinkwrap_mode": bar.shrinkwrap_mode,
+                "shrinkwrap_axis": bar.shrinkwrap_axis,
+                "shrinkwrap_space": bar.shrinkwrap_space,
+                "shrinkwrap_snap_mode": bar.shrinkwrap_snap_mode,
+                "shrinkwrap_priority": bar.shrinkwrap_priority, # Salvar prioridade
+                "show_content": bar.show_content,
+                "show_bones": bar.show_bones,
+                "show_modifiers": bar.show_modifiers
+            }
+            bars_data.append(bar_data)
+        preset_name = props.active_preset.lower().replace(' ', '_')
+        unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+        unsaved_bars[preset_name] = bars_data
+        props.unsaved_bars = json.dumps(unsaved_bars)
+
+# --- Scene Properties ---
+class GO_GerenciadorOssosProps(bpy.types.PropertyGroup):
+    go_copy_bars: bpy.props.CollectionProperty(type=GO_CopyBarItem)
+    active_copy_bar_index: bpy.props.IntProperty()
+    active_preset: bpy.props.StringProperty(default="Padrão")
+    has_unsaved_changes: bpy.props.BoolProperty(default=False)
+    unsaved_preset: bpy.props.StringProperty()
+    unsaved_bars: bpy.props.StringProperty()
+    show_initial_load_button: bpy.props.BoolProperty(default=True)
+    mostrar_na_armadura: bpy.props.BoolProperty(default=False)
+    is_loading: bpy.props.BoolProperty(default=False)
+
+# --- Preset Management Functions ---
+def get_presets_file_path():
+    addon_path = os.path.dirname(os.path.realpath(__file__))
+    presets_dir = os.path.join(addon_path, "go_bone_manager")
+    if not os.path.exists(presets_dir):
+        os.makedirs(presets_dir)
+    return os.path.join(presets_dir, "go_bone_manager_presets.json")
+
+def load_presets():
+    presets_file = get_presets_file_path()
+    if os.path.exists(presets_file):
+        try:
+            with open(presets_file, 'r', encoding='utf-8') as f:
+                presets = json.load(f)
+                if "Padrão" not in presets:
+                    presets.insert(0, "Padrão")
+                return presets
+        except:
+            return ["Padrão"]
+    return ["Padrão"]
+
+def save_presets(presets):
+    presets_file = get_presets_file_path()
+    try:
+        with open(presets_file, 'w', encoding='utf-8') as f:
+            json.dump(presets, f, indent=4)
+    except Exception as e:
+        print(f"Erro ao salvar presets: {str(e)}")
+
+# --- Operator Definitions ---
+class GO_AdicionarBarra(bpy.types.Operator):
+    bl_idname = "object.go_adicionar_barra"
+    bl_label = "Adicionar Barra"
+    bl_description = "Adiciona uma nova barra de gerenciamento de ossos"
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        new_bar = props.go_copy_bars.add()
+        new_bar.name = "Barra"
+        new_bar._update_bar_name(context)
+        new_bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_RemoverBarra(bpy.types.Operator):
+    bl_idname = "object.go_remover_barra"
+    bl_label = "Remover Barra"
+    bl_description = "Remove a barra selecionada"
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.index < len(props.go_copy_bars):
+            props.go_copy_bars.remove(self.index)
+            if props.active_copy_bar_index >= len(props.go_copy_bars):
+                props.active_copy_bar_index = max(0, len(props.go_copy_bars) - 1)
+            if props.go_copy_bars:
+                props.go_copy_bars[0]._update_unsaved_bars(context)
+            else:
+                preset_name = props.active_preset.lower().replace(' ', '_')
+                unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+                unsaved_bars[preset_name] = []
+                props.unsaved_bars = json.dumps(unsaved_bars)
+            props.has_unsaved_changes = True
+            props.unsaved_preset = props.active_preset
+        return {'FINISHED'}
+
+class GO_MoverBarraCima(bpy.types.Operator):
+    bl_idname = "object.go_mover_barra_cima"
+    bl_label = "Mover Barra para Cima"
+    bl_description = "Move a barra selecionada para cima na lista"
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 < self.index < len(props.go_copy_bars):
+            props.go_copy_bars.move(self.index, self.index - 1)
+            props.active_copy_bar_index = self.index - 1
+            props.go_copy_bars[self.index - 1]._update_unsaved_bars(context)
+            props.has_unsaved_changes = True
+            props.unsaved_preset = props.active_preset
+        return {'FINISHED'}
+
+class GO_MoverBarraBaixo(bpy.types.Operator):
+    bl_idname = "object.go_mover_barra_baixo"
+    bl_label = "Mover Barra para Baixo"
+    bl_description = "Move a barra selecionada para baixo na lista"
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.index < len(props.go_copy_bars) - 1:
+            props.go_copy_bars.move(self.index, self.index + 1)
+            props.active_copy_bar_index = self.index + 1
+            props.go_copy_bars[self.index + 1]._update_unsaved_bars(context)
+            props.has_unsaved_changes = True
+            props.unsaved_preset = props.active_preset
+        return {'FINISHED'}
+
+class GO_AlternarBarra(bpy.types.Operator):
+    bl_idname = "object.go_alternar_barra"
+    bl_label = "Alternar Barra"
+    bl_description = "Mostra ou esconde o conteúdo da barra"
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.index < len(props.go_copy_bars):
+            props.go_copy_bars[self.index].show_content = not props.go_copy_bars[self.index].show_content
+        return {'FINISHED'}
+
+class GO_AlternarMostrarOssos(bpy.types.Operator):
+    bl_idname = "object.go_alternar_mostrar_ossos"
+    bl_label = "Alternar Mostrar Ossos"
+    bl_description = "Mostra ou esconde o gerenciador de ossos"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            bar.show_bones = not bar.show_bones
+            context.view_layer.update()
+        return {'FINISHED'}
+
+class GO_AlternarMostrarModificadores(bpy.types.Operator):
+    bl_idname = "object.go_alternar_mostrar_modificadores"
+    bl_label = "Alternar Mostrar Modificadores"
+    bl_description = "Mostra ou esconde o gerenciador de modificadores"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            bar.show_modifiers = not bar.show_modifiers
+            context.view_layer.update()
+        return {'FINISHED'}
+
+class GO_CancelarModificador(bpy.types.Operator):
+    bl_idname = "object.go_cancelar_modificador"
+    bl_label = "Cancelar Modificador"
+    bl_description = "Cancela o modificador aplicado aos ossos (remove apenas +M)"
+    bar_index: bpy.props.IntProperty()
+
+    def _remove_all_shrinkwrap_drivers(self, armature_obj, bone_name):
+        if not armature_obj.animation_data or not armature_obj.animation_data.drivers:
+            return
+        drivers_to_remove = []
+        for driver in armature_obj.animation_data.drivers:
+            expected_path_prefix = f'pose.bones["{bone_name}"].constraints["Shrinkwrap+M'
+            if driver.data_path.startswith(expected_path_prefix) and '].' in driver.data_path:
+                while driver.driver.variables:
+                    var = driver.driver.variables[0]
+                    driver.driver.variables.remove(var)
+                drivers_to_remove.append(driver)
+        for driver in drivers_to_remove:
+            armature_obj.animation_data.drivers.remove(driver)
+        if armature_obj.animation_data and not armature_obj.animation_data.drivers:
+            armature_obj.animation_data_clear()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            armature = bar.armature_object
+            if not armature or armature.type != 'ARMATURE':
+                self.report({'ERROR'}, "Selecione uma armadura válida!")
+                return {'CANCELLED'}
+            for bone_item in bar.ossos_selecionados:
+                bone = armature.pose.bones.get(bone_item.name)
+                if bone:
+                    self._remove_all_shrinkwrap_drivers(armature, bone.name)
+                    for constraint in list(bone.constraints):
+                        if constraint.type == 'SHRINKWRAP' and constraint.name.startswith("Shrinkwrap+M"):
+                            bone.constraints.remove(constraint)
+            context.view_layer.depsgraph.update()
+            self.report({'INFO'}, "Modificadores +M removidos dos ossos selecionados.")
+        return {'FINISHED'}
+
+class GO_RemoverModificadorSelecionado(bpy.types.Operator):
+    bl_idname = "object.go_remover_modificador_selecionado"
+    bl_label = "Remover Modificador"
+    bl_description = "Remove TODOS os modificadores do tipo selecionado dos ossos"
+    bar_index: bpy.props.IntProperty()
+
+    def _remove_all_shrinkwrap_drivers(self, armature_obj, bone_name):
+        if not armature_obj.animation_data or not armature_obj.animation_data.drivers:
+            return
+        drivers_to_remove = []
+        for driver in armature_obj.animation_data.drivers:
+            expected_path_prefix = f'pose.bones["{bone_name}"].constraints["Shrinkwrap+M'
+            if driver.data_path.startswith(expected_path_prefix) and '].' in driver.data_path:
+                while driver.driver.variables:
+                    var = driver.driver.variables[0]
+                    driver.driver.variables.remove(var)
+                drivers_to_remove.append(driver)
+        for driver in drivers_to_remove:
+            armature_obj.animation_data.drivers.remove(driver)
+        if armature_obj.animation_data and not armature_obj.animation_data.drivers:
+            armature_obj.animation_data_clear()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            modifier_type = bar.modificador_selecionado
+            if modifier_type == 'NONE':
+                self.report({'ERROR'}, "Nenhum modificador selecionado!")
+                return {'CANCELLED'}
+            armature = bar.armature_object
+            if not armature or armature.type != 'ARMATURE':
+                self.report({'ERROR'}, "Selecione uma armadura válida!")
+                return {'CANCELLED'}
+            for bone_item in bar.ossos_selecionados:
+                bone = armature.pose.bones.get(bone_item.name)
+                if bone:
+                    self._remove_all_shrinkwrap_drivers(armature, bone.name)
+                    for constraint in list(bone.constraints):
+                        if constraint.type == modifier_type:
+                            bone.constraints.remove(constraint)
+            context.view_layer.depsgraph.update()
+            self.report({'INFO'}, f"Todos modificadores {modifier_type} removidos dos ossos selecionados.")
+        return {'FINISHED'}
+
+class GO_MostrarNaInterface(bpy.types.Operator):
+    bl_idname = "object.go_mostrar_na_interface"
+    bl_label = "Mostrar na Interface"
+    bl_description = "Mostra o addon na interface lateral do Blender"
+
+    def execute(self, context):
+        context.scene.go_gerenciador_ossos_props.mostrar_na_armadura = False
+        self.report({'INFO'}, "Addon será exibido na interface lateral.")
+        return {'FINISHED'}
+
+class GO_MostrarNaArmadura(bpy.types.Operator):
+    bl_idname = "object.go_mostrar_na_armadura"
+    bl_label = "Mostrar na Armadura"
+    bl_description = "Mostra o addon na seção de dados da armadura"
+
+    def execute(self, context):
+        context.scene.go_gerenciador_ossos_props.mostrar_na_armadura = True
+        self.report({'INFO'}, "Addon será exibido na seção de dados da armadura.")
+        return {'FINISHED'}
+
+class GO_AdicionarOssoSlot(bpy.types.Operator):
+    bl_idname = "object.go_adicionar_osso_slot"
+    bl_label = "Adicionar Slot de Osso"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            bar.ossos_selecionados.add()
+            bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_RemoverOssoSlot(bpy.types.Operator):
+    bl_idname = "object.go_remover_osso_slot"
+    bl_label = "Remover Slot de Osso"
+    bar_index: bpy.props.IntProperty()
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            if 0 <= self.index < len(bar.ossos_selecionados): # Verifica se o índice do osso é válido
+                bar.ossos_selecionados.remove(self.index)
+                bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_AdicionarOssosSelecionados(bpy.types.Operator):
+    bl_idname = "object.go_adicionar_ossos_selecionados"
+    bl_label = "Adicionar Ossos Selecionados"
+    bl_description = "Adiciona os ossos selecionados (Modo Pose/Edição) da armadura ativa para a lista"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if not (0 <= self.bar_index < len(props.go_copy_bars)):
+            return {'CANCELLED'}
+            
+        bar = props.go_copy_bars[self.bar_index]
+        armature = bar.armature_object
+        
+        if not armature:
+            self.report({'ERROR'}, "Nenhuma armadura definida na barra.")
+            return {'CANCELLED'}
+
+        if context.active_object != armature:
+            self.report({'ERROR'}, "Armadura definida na barra não é o objeto ativo. Selecione-a e entre no Modo Pose ou Edição.")
+            return {'CANCELLED'}
+
+        current_bones = {bone.name for bone in bar.ossos_selecionados if bone.name}
+        added_count = 0
+        selected_bone_names = []
+
+        if context.mode == 'POSE':
+            selected_bone_names = [b.name for b in context.selected_pose_bones]
+        elif context.mode == 'EDIT': # 'EDIT_ARMATURE'
+            selected_bone_names = [b.name for b in armature.data.edit_bones if b.select]
+        else:
+            self.report({'INFO'}, "Selecione ossos no Modo Pose ou Modo Edição da armadura.")
+            return {'CANCELLED'}
+
+        if not selected_bone_names:
+            self.report({'INFO'}, "Nenhum osso selecionado no Modo Pose ou Edição.")
+            return {'CANCELLED'}
+
+        for bone_name in selected_bone_names:
+            if bone_name not in current_bones:
+                slot = bar.ossos_selecionados.add()
+                slot.name = bone_name
+                current_bones.add(bone_name) 
+                added_count += 1
+        
+        if added_count > 0:
+            bar._trigger_unsaved_changes(context)
+            self.report({'INFO'}, f"{added_count} ossos adicionados à lista.")
+        else:
+            self.report({'INFO'}, "Nenhum osso novo selecionado para adicionar (já estão na lista).")
+        
+        return {'FINISHED'}
+
+class GO_RemoverUltimoOssoSlot(bpy.types.Operator):
+    bl_idname = "object.go_remover_ultimo_osso_slot"
+    bl_label = "Remover Último Slot de Osso"
+    bl_description = "Remove o último slot de osso adicionado"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            if bar.ossos_selecionados:
+                bar.ossos_selecionados.remove(len(bar.ossos_selecionados) - 1)
+                bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_RemoverTodosOssoSlots(bpy.types.Operator):
+    bl_idname = "object.go_remover_todos_osso_slots"
+    bl_label = "Limpar Ossos dos Slots"
+    bl_description = "Remove todos os ossos dos slots, mas mantém os slots"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            for bone_item in bar.ossos_selecionados:
+                bone_item.name = ""
+            bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_RemoverTodosSlots(bpy.types.Operator):
+    bl_idname = "object.go_remover_todos_slots"
+    bl_label = "Remover Todos Slots de Osso"
+    bl_description = "Remove todos os slots de osso adicionados"
+    bar_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            bar.ossos_selecionados.clear()
+            bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_SetModificador(bpy.types.Operator):
+    bl_idname = "object.go_set_modificador"
+    bl_label = "Definir Modificador"
+    bar_index: bpy.props.IntProperty()
+    modificador: bpy.props.StringProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            bar.modificador_selecionado = self.modificador
+            bar._trigger_unsaved_changes(context)
+            context.view_layer.update()
+        return {'FINISHED'}
+
+class GO_AplicarModificador(bpy.types.Operator):
+    bl_idname = "object.go_aplicar_modificador"
+    bl_label = "Aplicar Modificador"
+    bl_description = "Aplica o modificador selecionado aos ossos"
+    bar_index: bpy.props.IntProperty()
+
+    def _remove_all_shrinkwrap_drivers(self, armature_obj, bone_name):
+        if not armature_obj.animation_data or not armature_obj.animation_data.drivers:
+            return
+        drivers_to_remove = []
+        for driver in armature_obj.animation_data.drivers:
+            expected_path_prefix = f'pose.bones["{bone_name}"].constraints["Shrinkwrap+M'
+            if driver.data_path.startswith(expected_path_prefix) and '].' in driver.data_path:
+                while driver.driver.variables:
+                    var = driver.driver.variables[0]
+                    driver.driver.variables.remove(var)
+                drivers_to_remove.append(driver)
+        for driver in drivers_to_remove:
+            armature_obj.animation_data.drivers.remove(driver)
+        if armature_obj.animation_data and not armature_obj.animation_data.drivers:
+            armature_obj.animation_data_clear()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        if 0 <= self.bar_index < len(props.go_copy_bars):
+            bar = props.go_copy_bars[self.bar_index]
+            armature = bar.armature_object
+            if not armature or armature.type != 'ARMATURE':
+                self.report({'ERROR'}, "Selecione uma armadura válida!")
+                return {'CANCELLED'}
+            if not bar.ossos_selecionados:
+                self.report({'ERROR'}, "Selecione pelo menos um osso antes de aplicar o modificador!")
+                return {'CANCELLED'}
+            scene = bpy.context.scene
+            if not scene:
+                if bpy.data.scenes:
+                    scene = bpy.data.scenes[0]
+                else:
+                    self.report({'ERROR'}, "Nenhuma cena disponível para vincular os drivers!")
+                    return {'CANCELLED'}
+            if not isinstance(scene, bpy.types.Scene):
+                self.report({'ERROR'}, "Cena inválida para vincular os drivers!")
+                return {'CANCELLED'}
+            if bar.modificador_selecionado == 'SHRINKWRAP':
+                for bone_item in bar.ossos_selecionados:
+                    bone = armature.pose.bones.get(bone_item.name)
+                    if bone:
+                        self._remove_all_shrinkwrap_drivers(armature, bone.name)
+                        constraints_to_remove = [c for c in bone.constraints if c.type == 'SHRINKWRAP' and c.name.startswith("Shrinkwrap+M")]
+                        for constraint in constraints_to_remove:
+                            bone.constraints.remove(constraint)
+                            
+                        main_modifier = bone.constraints.new(type='SHRINKWRAP')
+                        main_modifier.name = "Shrinkwrap+M_Main"
+                        main_modifier.target = bar.shrinkwrap_target
+                        main_modifier.distance = bar.shrinkwrap_distance
+                        main_modifier.shrinkwrap_type = bar.shrinkwrap_mode
+                        main_modifier.project_axis = bar.shrinkwrap_axis
+                        main_modifier.wrap_mode = bar.shrinkwrap_snap_mode
+                        main_modifier.target_space = bar.shrinkwrap_space
+
+                        # Lógica de Prioridade
+                        if bar.shrinkwrap_priority == 'FIRST' and len(bone.constraints) > 1:
+                            bone.constraints.move(from_index=len(bone.constraints)-1, to_index=0)
+
+                        self._add_driver(main_modifier, 'distance', f'go_gerenciador_ossos_props.go_copy_bars[{self.bar_index}].shrinkwrap_distance', scene)
+                        self._add_driver(main_modifier, 'influence', f'go_gerenciador_ossos_props.go_copy_bars[{self.bar_index}].shrinkwrap_influence', scene)
+                        self._add_driver(main_modifier, 'project_axis', f'go_gerenciador_ossos_props.go_copy_bars[{self.bar_index}].shrinkwrap_axis', scene)
+                        self._add_driver(main_modifier, 'shrinkwrap_type', f'go_gerenciador_ossos_props.go_copy_bars[{self.bar_index}].shrinkwrap_mode', scene)
+                        self._add_driver(main_modifier, 'wrap_mode', f'go_gerenciador_ossos_props.go_copy_bars[{self.bar_index}].shrinkwrap_snap_mode', scene)
+                        self._add_driver(main_modifier, 'target_space', f'go_gerenciador_ossos_props.go_copy_bars[{self.bar_index}].shrinkwrap_space', scene)
+            elif bar.modificador_selecionado != 'NONE':
+                self.report({'ERROR'}, "Modificador não suportado!")
+                return {'CANCELLED'}
+            bpy.context.view_layer.depsgraph.update()
+            if bpy.context.view_layer:
+                bpy.context.view_layer.update()
+            self.report({'INFO'}, "Modificador aplicado com sucesso.")
+        return {'FINISHED'}
+
+    def _add_driver(self, constraint, prop_name, driver_prop, scene):
+        if prop_name == 'target':
+            return
+        try:
+            driver = constraint.driver_add(prop_name)
+            if not driver:
+                self.report({'WARNING'}, f"Não foi possível criar driver para {prop_name}")
+                return
+            while driver.driver.variables:
+                var = driver.driver.variables[0]
+                driver.driver.variables.remove(var)
+            var = driver.driver.variables.new()
+            if not var:
+                self.report({'WARNING'}, f"Não foi possível criar variável para o driver de {prop_name}")
+                return
+            var.name = driver_prop.split('.')[-1]
+            var.type = 'SINGLE_PROP'
+            var.targets[0].id_type = 'SCENE'
+            var.targets[0].id = scene
+            var.targets[0].data_path = driver_prop
+            if not var.targets[0].id:
+                self.report({'WARNING'}, f"Não foi possível vincular a cena ao driver de {prop_name}")
+                return
+            driver.driver.expression = var.name
+            driver.driver.is_valid = True
+        except Exception as e:
+            self.report({'WARNING'}, f"Erro ao adicionar driver para {prop_name}: {str(e)}")
+
+class GO_CreateCopyBarsPreset(bpy.types.Operator):
+    bl_idname = "object.go_create_copy_bars_preset"
+    bl_label = pgettext_iface("Novo Preset")
+    bl_description = pgettext_iface("Cria um novo preset para barras de cópia/cola")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    preset_name: bpy.props.StringProperty(
+        name=pgettext_iface("Nome do Preset"),
+        description=pgettext_iface("Digite o nome do novo preset"),
+        default="Novo Preset"
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        if not self.preset_name:
+            self.report({'ERROR'}, pgettext("O nome do preset não pode estar vazio!"))
+            return {'CANCELLED'}
+        presets = load_presets()
+        if self.preset_name in presets:
+            self.report({'ERROR'}, pgettext("Preset '{}' já existe! Escolha outro nome.").format(self.preset_name))
+            return {'CANCELLED'}
+        presets.append(self.preset_name)
+        save_presets(presets)
+        bpy.ops.object.go_set_copy_bars_preset(preset_name=self.preset_name)
+        self.report({'INFO'}, pgettext("Preset '{}' criado com sucesso.").format(self.preset_name))
+        return {'FINISHED'}
+
+class GO_SetCopyBarsPreset(bpy.types.Operator):
+    bl_idname = "object.go_set_copy_bars_preset"
+    bl_label = "Definir Preset de Barras"
+    preset_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        props.is_loading = True
+        try:
+            if props.has_unsaved_changes:
+                current_bars_data = []
+                for bar in props.go_copy_bars:
+                    bar_data = {
+                        "name": bar.name,
+                        "bones": [bone.name for bone in bar.ossos_selecionados if bone.name],
+                        "modifier": bar.modificador_selecionado,
+                        "shrinkwrap_target": bar.shrinkwrap_target.name if bar.shrinkwrap_target else "",
+                        "shrinkwrap_distance": bar.shrinkwrap_distance,
+                        "shrinkwrap_influence": bar.shrinkwrap_influence,
+                        "shrinkwrap_mode": bar.shrinkwrap_mode,
+                        "shrinkwrap_axis": bar.shrinkwrap_axis,
+                        "shrinkwrap_space": bar.shrinkwrap_space,
+                        "shrinkwrap_snap_mode": bar.shrinkwrap_snap_mode,
+                        "shrinkwrap_priority": bar.shrinkwrap_priority, # Salvar prioridade
+                        "show_content": bar.show_content,
+                        "show_bones": bar.show_bones,
+                        "show_modifiers": bar.show_modifiers
+                    }
+                    current_bars_data.append(bar_data)
+                unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+                current_preset_key = props.active_preset.lower().replace(' ', '_')
+                unsaved_bars[current_preset_key] = current_bars_data
+                props.unsaved_bars = json.dumps(unsaved_bars)
+            props.active_preset = self.preset_name
+            addon_path = os.path.dirname(os.path.realpath(__file__))
+            save_dir = os.path.join(addon_path, "go_bone_manager")
+            preset_filename = f"go_bone_manager_{self.preset_name.lower().replace(' ', '_')}.json"
+            save_path = os.path.join(save_dir, preset_filename)
+            props.go_copy_bars.clear()
+            unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+            preset_key = self.preset_name.lower().replace(' ', '_')
+            bars_to_load = None
+            source_is_unsaved = False
+            if preset_key in unsaved_bars and unsaved_bars[preset_key] is not None:
+                bars_to_load = unsaved_bars[preset_key]
+                source_is_unsaved = True
+            elif os.path.exists(save_path):
+                try:
+                    with open(save_path, 'r', encoding='utf-8') as f:
+                        bars_to_load = json.load(f)
+                except Exception as e:
+                    self.report({'WARNING'}, pgettext("Erro ao carregar preset '{}': {}").format(self.preset_name, str(e)))
+            if bars_to_load is not None:
+                try:
+                    for bar_data in bars_to_load:
+                        new_bar = props.go_copy_bars.add()
+                        new_bar.name = bar_data.get("name", "Barra")
+                        new_bar.modificador_selecionado = bar_data.get("modifier", "NONE")
+                        new_bar.shrinkwrap_distance = bar_data.get("shrinkwrap_distance", 0.01)
+                        new_bar.shrinkwrap_influence = bar_data.get("shrinkwrap_influence", 1.0)
+                        new_bar.shrinkwrap_mode = bar_data.get("shrinkwrap_mode", "PROJECT")
+                        new_bar.shrinkwrap_axis = bar_data.get("shrinkwrap_axis", "POS_Y")
+                        new_bar.shrinkwrap_space = bar_data.get("shrinkwrap_space", "LOCAL")
+                        new_bar.shrinkwrap_snap_mode = bar_data.get("shrinkwrap_snap_mode", "ON_SURFACE")
+                        new_bar.shrinkwrap_priority = bar_data.get("shrinkwrap_priority", "LAST") # Carregar prioridade
+                        new_bar.show_content = bar_data.get("show_content", True)
+                        new_bar.show_bones = bar_data.get("show_bones", False)
+                        new_bar.show_modifiers = bar_data.get("show_modifiers", False)
+                        target_name = bar_data.get("shrinkwrap_target", "")
+                        if target_name:
+                            target = bpy.data.objects.get(target_name)
+                            if target:
+                                new_bar.shrinkwrap_target = target
+                        for bone_name in bar_data.get("bones", []):
+                            bone_item = new_bar.ossos_selecionados.add()
+                            bone_item.name = bone_name
+                    if source_is_unsaved:
+                        props.has_unsaved_changes = True
+                        props.unsaved_preset = self.preset_name
+                    else:
+                        props.has_unsaved_changes = False
+                        props.unsaved_preset = ""
+                except Exception as e:
+                    self.report({'WARNING'}, pgettext("Erro ao carregar dados do preset '{}': {}").format(self.preset_name, str(e)))
+                    bars_to_load = None
+            if bars_to_load is None:
+                new_bar = props.go_copy_bars.add()
+                new_bar.name = "Barra 1"
+                props.has_unsaved_changes = True
+                props.unsaved_preset = self.preset_name
+                new_bar._update_unsaved_bars(context)
+                self.report({'INFO'}, pgettext("Preset '{}' inicializado.").format(self.preset_name))
+        finally:
+            props.is_loading = False
+        props.show_initial_load_button = False
+        return {'FINISHED'}
+
+class GO_RemoveCopyBarsPreset(bpy.types.Operator):
+    bl_idname = "object.go_remove_copy_bars_preset"
+    bl_label = pgettext_iface("Remover Preset")
+    bl_description = pgettext_iface("Remove o preset selecionado")
+    preset_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        if self.preset_name == "Padrão":
+            self.report({'ERROR'}, pgettext("O preset 'Padrão' não pode ser removido!"))
+            return {'CANCELLED'}
+        presets = load_presets()
+        if self.preset_name not in presets:
+            self.report({'ERROR'}, pgettext("Preset '{}' não encontrado!").format(self.preset_name))
+            return {'CANCELLED'}
+        presets.remove(self.preset_name)
+        save_presets(presets)
+        addon_path = os.path.dirname(os.path.realpath(__file__))
+        save_dir = os.path.join(addon_path, "go_bone_manager")
+        preset_filename = f"go_bone_manager_{self.preset_name.lower().replace(' ', '_')}.json"
+        save_path = os.path.join(save_dir, preset_filename)
+        if os.path.exists(save_path):
+            try:
+                os.remove(save_path)
+            except Exception as e:
+                self.report({'WARNING'}, pgettext("Erro ao excluir o arquivo do preset '{}': {}").format(self.preset_name, str(e)))
+        props = context.scene.go_gerenciador_ossos_props
+        unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+        preset_key = self.preset_name.lower().replace(' ', '_')
+        if preset_key in unsaved_bars:
+            del unsaved_bars[preset_key]
+            props.unsaved_bars = json.dumps(unsaved_bars)
+        if props.active_preset == self.preset_name:
+            bpy.ops.object.go_set_copy_bars_preset(preset_name="Padrão")
+        if props.unsaved_preset == self.preset_name:
+            props.unsaved_preset = ""
+            props.has_unsaved_changes = False
+        self.report({'INFO'}, pgettext("Preset '{}' removido com sucesso.").format(self.preset_name))
+        return {'FINISHED'}
+
+class GO_SaveCopyBars(bpy.types.Operator):
+    bl_idname = "object.go_save_copy_bars"
+    bl_label = pgettext_iface("Salvar Barras")
+    bl_description = pgettext_iface("Salva as barras de cópia/cola no preset ativo")
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        preset_name = props.active_preset.lower().replace(' ', '_')
+        addon_path = os.path.dirname(os.path.realpath(__file__))
+        save_dir = os.path.join(addon_path, "go_bone_manager")
+        if not os.path.exists(save_dir):
+            os.makedirs(save_dir)
+        save_path = os.path.join(save_dir, f"go_bone_manager_{preset_name}.json")
+        copy_bars_data = []
+        for bar in props.go_copy_bars:
+            bar_data = {
+                "name": bar.name,
+                "bones": [bone.name for bone in bar.ossos_selecionados if bone.name],
+                "modifier": bar.modificador_selecionado,
+                "shrinkwrap_target": bar.shrinkwrap_target.name if bar.shrinkwrap_target else "",
+                "shrinkwrap_distance": bar.shrinkwrap_distance,
+                "shrinkwrap_influence": bar.shrinkwrap_influence,
+                "shrinkwrap_mode": bar.shrinkwrap_mode,
+                "shrinkwrap_axis": bar.shrinkwrap_axis,
+                "shrinkwrap_space": bar.shrinkwrap_space,
+                "shrinkwrap_snap_mode": bar.shrinkwrap_snap_mode,
+                "shrinkwrap_priority": bar.shrinkwrap_priority, # Salvar prioridade
+                "show_content": bar.show_content,
+                "show_bones": bar.show_bones,
+                "show_modifiers": bar.show_modifiers
+            }
+            copy_bars_data.append(bar_data)
+        try:
+            with open(save_path, 'w', encoding='utf-8') as f:
+                json.dump(copy_bars_data, f, indent=4)
+            self.report({'INFO'}, pgettext("Barras de cópia salvas para o preset '{}' em: {}").format(props.active_preset, save_path))
+            props.has_unsaved_changes = False
+            props.unsaved_preset = ""
+            unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+            if preset_name in unsaved_bars:
+                del unsaved_bars[preset_name]
+                props.unsaved_bars = json.dumps(unsaved_bars)
+        except Exception as e:
+            self.report({'ERROR'}, pgettext("Erro ao salvar o arquivo: {}").format(str(e)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+class GO_LoadCopyBars(bpy.types.Operator):
+    bl_idname = "object.go_load_copy_bars"
+    bl_label = pgettext_iface("Carregar Barras")
+    bl_description = pgettext_iface("Carrega as barras de cópia/cola do preset ativo")
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        preset_name = props.active_preset.lower().replace(' ', '_')
+        addon_path = os.path.dirname(os.path.realpath(__file__))
+        save_dir = os.path.join(addon_path, "go_bone_manager")
+        save_path = os.path.join(save_dir, f"go_bone_manager_{preset_name}.json")
+        if not os.path.exists(save_path):
+            self.report({'WARNING'}, pgettext("Nenhum dado de barras encontrado para o preset '{}'.").format(props.active_preset))
+            return {'CANCELLED'}
+        props.is_loading = True
+        try:
+            with open(save_path, 'r', encoding='utf-8') as f:
+                bars_data = json.load(f)
+            props.go_copy_bars.clear()
+            for bar_data in bars_data:
+                new_bar = props.go_copy_bars.add()
+                new_bar.name = bar_data.get("name", "Barra")
+                new_bar.modificador_selecionado = bar_data.get("modifier", "NONE")
+                new_bar.shrinkwrap_distance = bar_data.get("shrinkwrap_distance", 0.01)
+                new_bar.shrinkwrap_influence = bar_data.get("shrinkwrap_influence", 1.0)
+                new_bar.shrinkwrap_mode = bar_data.get("shrinkwrap_mode", "PROJECT")
+                new_bar.shrinkwrap_axis = bar_data.get("shrinkwrap_axis", "POS_Y")
+                new_bar.shrinkwrap_space = bar_data.get("shrinkwrap_space", "LOCAL")
+                new_bar.shrinkwrap_snap_mode = bar_data.get("shrinkwrap_snap_mode", "ON_SURFACE")
+                new_bar.shrinkwrap_priority = bar_data.get("shrinkwrap_priority", "LAST") # Carregar prioridade
+                new_bar.show_content = bar_data.get("show_content", True)
+                new_bar.show_bones = bar_data.get("show_bones", False)
+                new_bar.show_modifiers = bar_data.get("show_modifiers", False)
+                target_name = bar_data.get("shrinkwrap_target", "")
+                if target_name:
+                    target = bpy.data.objects.get(target_name)
+                    if target:
+                        new_bar.shrinkwrap_target = target
+                for bone_name in bar_data.get("bones", []):
+                    bone_item = new_bar.ossos_selecionados.add()
+                    bone_item.name = bone_name
+            self.report({'INFO'}, pgettext("{} barras de cópia carregadas do preset '{}'.").format(len(bars_data), props.active_preset))
+            props.has_unsaved_changes = False
+            props.unsaved_preset = ""
+            unsaved_bars = json.loads(props.unsaved_bars) if props.unsaved_bars else {}
+            if preset_name in unsaved_bars:
+                del unsaved_bars[preset_name]
+                props.unsaved_bars = json.dumps(unsaved_bars)
+        except Exception as e:
+            self.report({'ERROR'}, pgettext("Erro ao carregar o arquivo: {}").format(str(e)))
+            return {'CANCELLED'}
+        finally:
+            props.is_loading = False
+        return {'FINISHED'}
+
+class GO_ClearCopyBars(bpy.types.Operator):
+    bl_idname = "object.go_clear_copy_bars"
+    bl_label = pgettext_iface("Excluir Barras Salvas")
+    bl_description = pgettext_iface("Exclui todas as barras de cópia/cola salvas do preset ativo")
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        preset_name = props.active_preset.lower().replace(' ', '_')
+        addon_path = os.path.dirname(os.path.realpath(__file__))
+        save_dir = os.path.join(addon_path, "go_bone_manager")
+        save_path = os.path.join(save_dir, f"go_bone_manager_{preset_name}.json")
+        if os.path.exists(save_path):
+            try:
+                os.remove(save_path)
+                self.report({'INFO'}, pgettext("Barras salvas do preset '{}' excluídas com sucesso.").format(props.active_preset))
+            except Exception as e:
+                self.report({'ERROR'}, pgettext("Erro ao excluir o arquivo: {}").format(str(e)))
+                return {'CANCELLED'}
+        else:
+            self.report({'WARNING'}, pgettext("Nenhum dado de barras encontrado para o preset '{}'.").format(props.active_preset))
+        props.go_copy_bars.clear()
+        new_bar = props.go_copy_bars.add()
+        props.is_loading = True
+        try:
+            new_bar.name = "Barra 1"
+        finally:
+            props.is_loading = False
+        new_bar._trigger_unsaved_changes(context)
+        return {'FINISHED'}
+
+class GO_ExportBars(bpy.types.Operator, ExportHelper):
+    bl_idname = "object.go_export_bars"
+    bl_label = pgettext_iface("Exportar Barras")
+    bl_description = pgettext_iface("Exporta as barras do preset ativo para um arquivo .json")
+    filename_ext = ".json"
+    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        export_data = []
+        for bar in props.go_copy_bars:
+            bar_data = {
+                "name": f"{bar.name} IM",
+                "bones": [bone.name for bone in bar.ossos_selecionados if bone.name],
+                "modifier": bar.modificador_selecionado,
+                "shrinkwrap_target": bar.shrinkwrap_target.name if bar.shrinkwrap_target else "",
+                "shrinkwrap_distance": bar.shrinkwrap_distance,
+                "shrinkwrap_influence": bar.shrinkwrap_influence,
+                "shrinkwrap_mode": bar.shrinkwrap_mode,
+                "shrinkwrap_axis": bar.shrinkwrap_axis,
+                "shrinkwrap_space": bar.shrinkwrap_space,
+                "shrinkwrap_snap_mode": bar.shrinkwrap_snap_mode,
+                "shrinkwrap_priority": bar.shrinkwrap_priority, # Salvar prioridade
+                "show_content": bar.show_content,
+                "show_bones": bar.show_bones,
+                "show_modifiers": bar.show_modifiers
+            }
+            export_data.append(bar_data)
+        try:
+            with open(self.filepath, 'w', encoding='utf-8') as f:
+                json.dump(export_data, f, indent=4)
+            self.report({'INFO'}, pgettext("{} barras exportadas para {}").format(len(export_data), os.path.basename(self.filepath)))
+        except Exception as e:
+            self.report({'ERROR'}, pgettext("Erro ao exportar arquivo: {}").format(str(e)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+class GO_ImportBars(bpy.types.Operator, ImportHelper):
+    bl_idname = "object.go_import_bars"
+    bl_label = pgettext_iface("Importar Barras")
+    bl_description = pgettext_iface("Importa barras de um arquivo .json para o preset ativo")
+    filename_ext = ".json"
+    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
+
+    def execute(self, context):
+        props = context.scene.go_gerenciador_ossos_props
+        try:
+            with open(self.filepath, 'r', encoding='utf-8') as f:
+                imported_data = json.load(f)
+        except Exception as e:
+            self.report({'ERROR'}, pgettext("Erro ao importar arquivo: {}").format(str(e)))
+            return {'CANCELLED'}
+        props.is_loading = True
+        try:
+            for bar_data in imported_data:
+                new_bar = props.go_copy_bars.add()
+                new_bar.name = bar_data.get("name", "Barra Importada")
+                new_bar.modificador_selecionado = bar_data.get("modifier", "NONE")
+                new_bar.shrinkwrap_distance = bar_data.get("shrinkwrap_distance", 0.01)
+                new_bar.shrinkwrap_influence = bar_data.get("shrinkwrap_influence", 1.0)
+                new_bar.shrinkwrap_mode = bar_data.get("shrinkwrap_mode", "PROJECT")
+                new_bar.shrinkwrap_axis = bar_data.get("shrinkwrap_axis", "POS_Y")
+                new_bar.shrinkwrap_space = bar_data.get("shrinkwrap_space", "LOCAL")
+                new_bar.shrinkwrap_snap_mode = bar_data.get("shrinkwrap_snap_mode", "ON_SURFACE")
+                new_bar.shrinkwrap_priority = bar_data.get("shrinkwrap_priority", "LAST") # Carregar prioridade
+                new_bar.show_content = bar_data.get("show_content", True)
+                new_bar.show_bones = bar_data.get("show_bones", False)
+                new_bar.show_modifiers = bar_data.get("show_modifiers", False)
+                target_name = bar_data.get("shrinkwrap_target", "")
+                if target_name:
+                    target = bpy.data.objects.get(target_name)
+                    if target:
+                        new_bar.shrinkwrap_target = target
+                for bone_name in bar_data.get("bones", []):
+                    bone_item = new_bar.ossos_selecionados.add()
+                    bone_item.name = bone_name
+        finally:
+            props.is_loading = False
+        if props.go_copy_bars:
+            props.go_copy_bars[-1]._trigger_unsaved_changes(context)
+        self.report({'INFO'}, pgettext("{} barras importadas. Salve o preset para mantê-las.").format(len(imported_data)))
+        return {'FINISHED'}
+
+class GO_PerformInitialLoad(bpy.types.Operator):
+    bl_idname = "object.go_perform_initial_load"
+    bl_label = pgettext_iface("Carregar Preset Padrão")
+    bl_description = pgettext_iface("Carrega o preset padrão de barras")
+
+    def execute(self, context):
+        bpy.ops.object.go_set_copy_bars_preset(preset_name="Padrão")
+        return {'FINISHED'}
+
+class GO_MT_CopyBarsPresets(bpy.types.Menu):
+    bl_label = pgettext_iface("Presets de Barras")
+    bl_idname = "GO_MT_copy_bars_presets"
+
+    def draw(self, context):
+        layout = self.layout
+        presets = load_presets()
+        for preset in presets:
+            row = layout.row(align=True)
+            op = row.operator("object.go_set_copy_bars_preset", text=preset, icon='PRESET')
+            op.preset_name = preset
+        layout.separator()
+        layout.operator("object.go_create_copy_bars_preset", text=pgettext_iface("Novo Preset"), icon='ADD')
+
+# --- Dynamic Modifier Menu per Bar ---
+def create_modifier_menu_class(bar_index):
+    class_name = f"GO_MT_modificador_menu_{bar_index}"
+    
+    def _draw_menu(self, context):
+        layout = self.layout
+        op = layout.operator("object.go_set_modificador", text="Nenhum")
+        op.bar_index = bar_index
+        op.modificador = "NONE"
+        op = layout.operator("object.go_set_modificador", text="Shrinkwrap")
+        op.bar_index = bar_index
+        op.modificador = "SHRINKWRAP"
+    
+    class_attrs = {
+        "bl_label": "Selecione o Modificador",
+        "bl_idname": class_name,
+        "draw": _draw_menu
+    }
+    
+    return type(class_name, (bpy.types.Menu,), class_attrs)
+
+# Dictionary to store registered menu classes
+go_registered_menu_classes = {}
+
+class GO_GerenciadorDeOssosPreferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Opções de Exibição:")
+        props = context.scene.go_gerenciador_ossos_props
+        box = layout.box()
+        row1 = box.row(align=True)
+        row1.scale_y = 1.5
+        interface_text = "Mostrar na Interface"
+        if not props.mostrar_na_armadura:
+            interface_text += " (Ativo)"
+            row1.operator("object.go_mostrar_na_interface", text=interface_text, icon="WINDOW")
+            row1.label(icon="CHECKMARK")
+        else:
+            row1.operator("object.go_mostrar_na_interface", text=interface_text, icon="WINDOW")
+            row1.label(icon="X")
+        row2 = box.row(align=True)
+        row2.scale_y = 1.5
+        armadura_text = "Mostrar na Armadura"
+        if props.mostrar_na_armadura:
+            armadura_text += " (Ativo)"
+            row2.operator("object.go_mostrar_na_armadura", text=armadura_text, icon="ARMATURE_DATA")
+            row2.label(icon="CHECKMARK")
+        else:
+            row2.operator("object.go_mostrar_na_armadura", text=armadura_text, icon="ARMATURE_DATA")
+            row2.label(icon="X")
+        layout.separator()
+        layout.label(text="Escolha onde o addon será exibido:")
+
+class GO_GerenciadorDeOssos(bpy.types.Panel):
+    bl_label = "Gerenciador de Ossos"
+    bl_idname = "GO_PT_gerenciador_ossos"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Ferramentas de Armadura"
+
+    @classmethod
+    def poll(cls, context):
+        return not context.scene.go_gerenciador_ossos_props.mostrar_na_armadura
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.go_gerenciador_ossos_props
+        box = layout.box()
+        box.label(text="Gerenciador de Ossos")
+        row_add_bar = box.row(align=True)
+        row_add_bar.scale_x = 1.0
+        row_add_bar.enabled = not props.show_initial_load_button
+        row_add_bar.operator("object.go_adicionar_barra", text="Adicionar Barra", icon='ADD')
+        box_bars = box.box()
+        row_label_bars = box_bars.row(align=True)
+        label_row = row_label_bars.row(align=True)
+        label_row.label(text="Barras de Modificadores")
+        label_row.separator(factor=0.5)
+        preset_row = row_label_bars.row(align=True)
+        if props.show_initial_load_button:
+            preset_row.operator("object.go_perform_initial_load", text=pgettext("Carregar Preset Padrão"), icon='FILE_REFRESH')
+        else:
+            preset_row.menu("GO_MT_copy_bars_presets", text=props.active_preset, icon="DOWNARROW_HLT")
+            row_remove_preset = row_label_bars.row(align=True)
+            row_remove_preset.enabled = (props.active_preset != "Padrão")
+            row_remove_preset.operator("object.go_remove_copy_bars_preset", text="", icon='TRASH').preset_name = props.active_preset
+        if not props.go_copy_bars and not props.show_initial_load_button:
+            box_bars.label(text="Nenhuma barra criada.")
+        for i, bar in enumerate(props.go_copy_bars):
+            row_outer = box_bars.row(align=True)
+            box_bar = row_outer.box()
+            box_bar.scale_y = 0.9
+            row_name = box_bar.row(align=True)
+            row_name.alignment = 'EXPAND'
+            row_name.prop(bar, "name", text="")
+            row_name.operator("object.go_alternar_barra", text="", icon='DOWNARROW_HLT' if bar.show_content else 'RIGHTARROW').index = i
+            box_armadura = box_bar.box()
+            box_armadura.label(text="Seleção de Armadura")
+            row = box_armadura.row(align=True)
+            row.prop(bar, "armature_object", text="Armadura")
+            box_botoes = box_armadura.box()
+            row_buttons = box_botoes.row(align=True)
+            row_buttons.scale_y = 1.0
+            row_buttons.scale_x = 1.0
+            row_buttons.operator("object.go_remover_modificador_selecionado", text="Remover", icon="X").bar_index = i
+            row_buttons.operator("object.go_cancelar_modificador", text="Cancelar", icon="TRASH").bar_index = i
+            row_buttons.operator("object.go_aplicar_modificador", text="Aplicar", icon="CHECKMARK").bar_index = i
+            if bar.show_content:
+                if bar.armature_object:
+                    box_ossos_geral = box_bar.box()
+                    row_toggle = box_ossos_geral.row(align=True)
+                    row_toggle.operator("object.go_alternar_mostrar_ossos", text="Gerenciador de Ossos", icon="DOWNARROW_HLT" if bar.show_bones else "RIGHTARROW").bar_index = i
+                    if bar.show_bones:
+                        row = box_ossos_geral.row(align=True)
+                        row.operator("object.go_adicionar_osso_slot", text="Adicionar Slot").bar_index = i
+                        row.operator("object.go_remover_ultimo_osso_slot", text="Remover Último").bar_index = i
+                        row.operator("object.go_remover_todos_osso_slots", text="", icon="TRASH").bar_index = i
+                        row.operator("object.go_remover_todos_slots", text="", icon="X").bar_index = i
+                        
+                        for j, bone_item in enumerate(bar.ossos_selecionados):
+                            row_bone = box_ossos_geral.row(align=True)
+                            split_bone = row_bone.split(factor=0.23, align=True)
+                            split_bone.label(text=f"{bone_item.name}")
+                            split_bone.prop_search(bone_item, "name", bar.armature_object.data, "bones", text="")
+                            remove_row = row_bone.row(align=True)
+                            remove_row.alignment = 'RIGHT'
+                            op = remove_row.operator("object.go_remover_osso_slot", text="", icon="X")
+                            op.bar_index = i
+                            op.index = j
+                            remove_row.label(text=f"{j + 1: >3}.")
+                            
+                        row_add_selected = box_ossos_geral.row()
+                        row_add_selected.operator("object.go_adicionar_ossos_selecionados", text="Adicionar Ossos Selecionados", icon="ADD").bar_index = i
+
+                    # --- INÍCIO: Correção de Layout ---
+                    # Adiciona um separador para forçar o layout
+                    # a empurrar a próxima caixa para baixo.
+                    box_bar.separator()
+                    # --- FIM: Correção de Layout ---
+
+                    box_mod = box_bar.box()
+                    row_toggle_mod = box_mod.row(align=True)
+                    row_toggle_mod.operator("object.go_alternar_mostrar_modificadores", text="Gerenciador de Modificadores", icon="DOWNARROW_HLT" if bar.show_modifiers else "RIGHTARROW").bar_index = i
+                    if bar.show_modifiers:
+                        row = box_mod.row()
+                        row.scale_y = 1.5
+                        menu_id = f"GO_MT_modificador_menu_{i}"
+                        row.menu(menu_id, text=bar.modificador_selecionado if bar.modificador_selecionado != "NONE" else "Selecionar Modificador", icon="MODIFIER")
+                        if bar.modificador_selecionado == 'SHRINKWRAP':
+                            
+                            box_priority = box_mod.box()
+                            box_priority.label(text="Prioridade da Restrição:")
+                            row_priority = box_priority.row(align=True)
+                            row_priority.prop_enum(bar, "shrinkwrap_priority", 'LAST')
+                            row_priority.prop_enum(bar, "shrinkwrap_priority", 'FIRST')
+                            
+                            box_mod.label(text="Configuração do Shrinkwrap")
+                            box_mod.prop(bar, "shrinkwrap_target", text="Alvo")
+                            row_distancia = box_mod.row(align=True)
+                            split_distancia = row_distancia.split(factor=0.23, align=True)
+                            split_distancia.label(text="Distância")
+                            split_distancia.prop(bar, "shrinkwrap_distance", text="")
+                            box_mod.prop(bar, "shrinkwrap_mode", text="Modo")
+                            box_mod.prop(bar, "shrinkwrap_axis", text="Eixo")
+                            box_mod.prop(bar, "shrinkwrap_snap_mode", text="Modo de Snap")
+                            row_influencia = box_mod.row(align=True)
+                            split_influencia = row_influencia.split(factor=0.23, align=True)
+                            split_influencia.label(text="Influência")
+                            split_influencia.prop(bar, "shrinkwrap_influence", text="", slider=True)
+            row_outer.separator(factor=0.5)
+            col_actions = row_outer.column(align=True)
+            col_actions.alignment = 'CENTER'
+            row_remove = col_actions.row(align=True)
+            row_remove.enabled = not props.show_initial_load_button
+            row_remove.operator("object.go_remover_barra", text="", icon='TRASH').index = i
+            row_move_up = col_actions.row(align=True)
+            row_move_up.enabled = (i > 0 and not props.show_initial_load_button)
+            row_move_up.operator("object.go_mover_barra_cima", text="", icon='TRIA_UP').index = i
+            row_move_down = col_actions.row(align=True)
+            row_move_down.enabled = (i < len(props.go_copy_bars) - 1 and not props.show_initial_load_button)
+            row_move_down.operator("object.go_mover_barra_baixo", text="", icon='TRIA_DOWN').index = i
+        row_import_export = box.row(align=True)
+        row_import_export.enabled = not props.show_initial_load_button
+        row_import_export.operator("object.go_import_bars", text=pgettext("Importar Barras"), icon="IMPORT")
+        row_import_export.operator("object.go_export_bars", text=pgettext("Exportar Barras"), icon="EXPORT")
+        row_bottom_buttons = box.row(align=True)
+        row_bottom_buttons.enabled = not props.show_initial_load_button
+        row_bottom_buttons.operator("object.go_save_copy_bars", text=pgettext("Salvar Barras"), icon="FILE_TICK")
+        row_bottom_buttons.operator("object.go_load_copy_bars", text=pgettext("Carregar Barras"), icon="FILE_REFRESH")
+        row_bottom_buttons.operator("object.go_clear_copy_bars", text="", icon="TRASH")
+        if props.has_unsaved_changes and not props.show_initial_load_button:
+            row_warning = box.row(align=True)
+            row_warning.label(text=pgettext("Alterações não salvas"), icon='ERROR')
+
+class GO_GerenciadorDeOssosArmadura(bpy.types.Panel):
+    bl_label = "Gerenciador de Ossos"
+    bl_idname = "GO_PT_gerenciador_de_ossos_armadura"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'data'
+    bl_parent_id = "DATA_PT_bone_collections"
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.go_gerenciador_ossos_props
+        return props.mostrar_na_armadura and context.object and context.object.type == 'ARMATURE'
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.go_gerenciador_ossos_props
+        layout.label(text="Gerenciador de Ossos para Armadura")
+        box = layout.box()
+        box.label(text="Gerenciador de Ossos")
+        row_add_bar = box.row(align=True)
+        row_add_bar.scale_x = 1.0
+        row_add_bar.enabled = not props.show_initial_load_button
+        row_add_bar.operator("object.go_adicionar_barra", text="Adicionar Barra", icon='ADD')
+        box_bars = box.box()
+        row_label_bars = box_bars.row(align=True)
+        label_row = row_label_bars.row(align=True)
+        label_row.label(text="Barras de Modificadores")
+        label_row.separator(factor=0.5)
+        preset_row = row_label_bars.row(align=True)
+        if props.show_initial_load_button:
+            preset_row.operator("object.go_perform_initial_load", text=pgettext("Carregar Preset Padrão"), icon='FILE_REFRESH')
+        else:
+            preset_row.menu("GO_MT_copy_bars_presets", text=props.active_preset, icon="DOWNARROW_HLT")
+            row_remove_preset = row_label_bars.row(align=True)
+            row_remove_preset.enabled = (props.active_preset != "Padrão")
+            row_remove_preset.operator("object.go_remove_copy_bars_preset", text="", icon='TRASH').preset_name = props.active_preset
+        if not props.go_copy_bars and not props.show_initial_load_button:
+            box_bars.label(text="Nenhuma barra criada.")
+        for i, bar in enumerate(props.go_copy_bars):
+            row_outer = box_bars.row(align=True)
+            box_bar = row_outer.box()
+            box_bar.scale_y = 0.9
+            row_name = box_bar.row(align=True)
+            row_name.alignment = 'EXPAND'
+            row_name.prop(bar, "name", text="")
+            row_name.operator("object.go_alternar_barra", text="", icon='DOWNARROW_HLT' if bar.show_content else 'RIGHTARROW').index = i
+            box_armadura = box_bar.box()
+            box_armadura.label(text="Seleção de Armadura")
+            row = box_armadura.row(align=True)
+            row.prop(bar, "armature_object", text="Armadura")
+            box_botoes = box_armadura.box()
+            row_buttons = box_botoes.row(align=True)
+            row_buttons.scale_y = 1.0
+            row_buttons.scale_x = 1.0
+            row_buttons.operator("object.go_remover_modificador_selecionado", text="Remover", icon="X").bar_index = i
+            row_buttons.operator("object.go_cancelar_modificador", text="Cancelar", icon="TRASH").bar_index = i
+            row_buttons.operator("object.go_aplicar_modificador", text="Aplicar", icon="CHECKMARK").bar_index = i
+            if bar.show_content:
+                if bar.armature_object:
+                    box_ossos_geral = box_bar.box()
+                    row_toggle = box_ossos_geral.row(align=True)
+                    row_toggle.operator("object.go_alternar_mostrar_ossos", text="Gerenciador de Ossos", icon="DOWNARROW_HLT" if bar.show_bones else "RIGHTARROW").bar_index = i
+                    if bar.show_bones:
+                        row = box_ossos_geral.row(align=True)
+                        row.operator("object.go_adicionar_osso_slot", text="Adicionar Slot").bar_index = i
+                        row.operator("object.go_remover_ultimo_osso_slot", text="Remover Último").bar_index = i
+                        row.operator("object.go_remover_todos_osso_slots", text="", icon="TRASH").bar_index = i
+                        row.operator("object.go_remover_todos_slots", text="", icon="X").bar_index = i
+
+                        for j, bone_item in enumerate(bar.ossos_selecionados):
+                            row_bone = box_ossos_geral.row(align=True)
+                            split_bone = row_bone.split(factor=0.23, align=True)
+                            split_bone.label(text=f"{bone_item.name}")
+                            split_bone.prop_search(bone_item, "name", bar.armature_object.data, "bones", text="")
+                            remove_row = row_bone.row(align=True)
+                            remove_row.alignment = 'RIGHT'
+                            op = remove_row.operator("object.go_remover_osso_slot", text="", icon="X")
+                            op.bar_index = i
+                            op.index = j
+                            remove_row.label(text=f"{j + 1: >3}.")
+                        
+                        row_add_selected = box_ossos_geral.row()
+                        row_add_selected.operator("object.go_adicionar_ossos_selecionados", text="Adicionar Ossos Selecionados", icon="ADD").bar_index = i
+
+                    # --- INÍCIO: Correção de Layout ---
+                    # Adiciona um separador para forçar o layout
+                    # a empurrar a próxima caixa para baixo.
+                    box_bar.separator()
+                    # --- FIM: Correção de Layout ---
+
+                    box_mod = box_bar.box()
+                    row_toggle_mod = box_mod.row(align=True)
+                    row_toggle_mod.operator("object.go_alternar_mostrar_modificadores", text="Gerenciador de Modificadores", icon="DOWNARROW_HLT" if bar.show_modifiers else "RIGHTARROW").bar_index = i
+                    if bar.show_modifiers:
+                        row = box_mod.row()
+                        row.scale_y = 1.5
+                        menu_id = f"GO_MT_modificador_menu_{i}"
+                        row.menu(menu_id, text=bar.modificador_selecionado if bar.modificador_selecionado != "NONE" else "Selecionar Modificador", icon="MODIFIER")
+                        if bar.modificador_selecionado == 'SHRINKWRAP':
+                            
+                            box_priority = box_mod.box()
+                            box_priority.label(text="Prioridade da Restrição:")
+                            row_priority = box_priority.row(align=True)
+                            row_priority.prop_enum(bar, "shrinkwrap_priority", 'LAST')
+                            row_priority.prop_enum(bar, "shrinkwrap_priority", 'FIRST')
+                            
+                            box_mod.label(text="Configuração do Shrinkwrap")
+                            box_mod.prop(bar, "shrinkwrap_target", text="Alvo")
+                            row_distancia = box_mod.row(align=True)
+                            split_distancia = row_distancia.split(factor=0.23, align=True)
+                            split_distancia.label(text="Distância")
+                            split_distancia.prop(bar, "shrinkwrap_distance", text="")
+                            box_mod.prop(bar, "shrinkwrap_mode", text="Modo")
+                            box_mod.prop(bar, "shrinkwrap_axis", text="Eixo")
+                            box_mod.prop(bar, "shrinkwrap_snap_mode", text="Modo de Snap")
+                            row_influencia = box_mod.row(align=True)
+                            split_influencia = row_influencia.split(factor=0.23, align=True)
+                            split_influencia.label(text="Influência")
+                            split_influencia.prop(bar, "shrinkwrap_influence", text="", slider=True)
+            row_outer.separator(factor=0.5)
+            col_actions = row_outer.column(align=True)
+            col_actions.alignment = 'CENTER'
+            row_remove = col_actions.row(align=True)
+            row_remove.enabled = not props.show_initial_load_button
+            row_remove.operator("object.go_remover_barra", text="", icon='TRASH').index = i
+            row_move_up = col_actions.row(align=True)
+            row_move_up.enabled = (i > 0 and not props.show_initial_load_button)
+            row_move_up.operator("object.go_mover_barra_cima", text="", icon='TRIA_UP').index = i
+            row_move_down = col_actions.row(align=True)
+            row_move_down.enabled = (i < len(props.go_copy_bars) - 1 and not props.show_initial_load_button)
+            row_move_down.operator("object.go_mover_barra_baixo", text="", icon='TRIA_DOWN').index = i
+        row_import_export = box.row(align=True)
+        row_import_export.enabled = not props.show_initial_load_button
+        row_import_export.operator("object.go_import_bars", text=pgettext("Importar Barras"), icon="IMPORT")
+        row_import_export.operator("object.go_export_bars", text=pgettext("Exportar Barras"), icon="EXPORT")
+        row_bottom_buttons = box.row(align=True)
+        row_bottom_buttons.enabled = not props.show_initial_load_button
+        row_bottom_buttons.operator("object.go_save_copy_bars", text=pgettext("Salvar Barras"), icon="FILE_TICK")
+        row_bottom_buttons.operator("object.go_load_copy_bars", text=pgettext("Carregar Barras"), icon="FILE_REFRESH")
+        row_bottom_buttons.operator("object.go_clear_copy_bars", text="", icon="TRASH")
+        if props.has_unsaved_changes and not props.show_initial_load_button:
+            row_warning = box.row(align=True)
+            row_warning.label(text=pgettext("Alterações não salvas"), icon='ERROR')
+
+def initialize_copy_bars(dummy):
+    try:
+        scenes = bpy.data.scenes
+    except AttributeError:
+        return
+    for scene in scenes:
+        props = scene.go_gerenciador_ossos_props
+        presets = load_presets()
+        if not presets:
+            presets = ["Padrão"]
+            save_presets(presets)
+        if not props.go_copy_bars and not props.unsaved_bars:
+            props.show_initial_load_button = True
+        else:
+            props.show_initial_load_button = False
+
+classes = (
+    GO_BoneItem,
+    GO_CopyBarItem,
+    GO_GerenciadorOssosProps,
+    GO_AdicionarBarra,
+    GO_RemoverBarra,
+    GO_MoverBarraCima,
+    GO_MoverBarraBaixo,
+    GO_AlternarBarra,
+    GO_AlternarMostrarOssos,
+    GO_AlternarMostrarModificadores,
+    GO_CancelarModificador,
+    GO_RemoverModificadorSelecionado,
+    GO_MostrarNaInterface,
+    GO_MostrarNaArmadura,
+    GO_AdicionarOssoSlot,
+    GO_RemoverOssoSlot,
+    GO_AdicionarOssosSelecionados,
+    GO_RemoverUltimoOssoSlot,
+    GO_RemoverTodosOssoSlots,
+    GO_RemoverTodosSlots,
+    GO_SetModificador,
+    GO_AplicarModificador,
+    GO_CreateCopyBarsPreset,
+    GO_SetCopyBarsPreset,
+    GO_RemoveCopyBarsPreset,
+    GO_SaveCopyBars,
+    GO_LoadCopyBars,
+    GO_ClearCopyBars,
+    GO_ExportBars,
+    GO_ImportBars,
+    GO_PerformInitialLoad,
+    GO_MT_CopyBarsPresets,
+    GO_GerenciadorDeOssosPreferences,
+    GO_GerenciadorDeOssos,
+    GO_GerenciadorDeOssosArmadura,
+)
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.go_gerenciador_ossos_props = bpy.props.PointerProperty(type=GO_GerenciadorOssosProps)
+    # Register dynamic modifier menus for up to 100 bars
+    for i in range(100):
+        menu_class = create_modifier_menu_class(i)
+        bpy.utils.register_class(menu_class)
+        go_registered_menu_classes[f"GO_MT_modificador_menu_{i}"] = menu_class
+    if initialize_copy_bars not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(initialize_copy_bars)
+    initialize_copy_bars(None)
+
+def unregister():
+    if initialize_copy_bars in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(initialize_copy_bars)
+    if hasattr(bpy.types.Scene, "go_gerenciador_ossos_props"):
+        del bpy.types.Scene.go_gerenciador_ossos_props
+    for menu_class in go_registered_menu_classes.values():
+        bpy.utils.unregister_class(menu_class)
+    go_registered_menu_classes.clear()
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+if __name__ == "__main__":
+    register()
